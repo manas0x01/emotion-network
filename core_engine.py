@@ -2,14 +2,14 @@
 """Exports:
     EmotionEngine – main engine class
     EXPANSIVE_EMOTIONS – taxonomy (201 concepts)
-    PAPER_BENCHMARK – benchmark dict from the paper
-    evaluate_live_benchmark – helper to run benchmark evaluation
+    evaluate_live_benchmark – live latency, plus scores measured by evaluate_models.py
 """
 
 import os
 import sys
 import time
 import math
+import re
 import json
 import pickle
 import argparse
@@ -17,10 +17,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from transformers import pipeline, AutoTokenizer, AutoModel
-from datasets import load_dataset
+# from datasets import load_dataset
 from sklearn.metrics import accuracy_score, precision_recall_fscore_support, confusion_matrix
 
-# ── 1. EXPANSIVE EMOTION TAXONOMY (201 Fine‑Grained Concepts) ────────
 TAXONOMY_200 = [
     'Joy', 'Happiness', 'Delight', 'Amusement', 'Elation', 'Euphoria', 'Ecstasy',
     'Contentment', 'Satisfaction', 'Serenity', 'Tranquility', 'Bliss', 'Gratitude',
@@ -55,53 +54,131 @@ TAXONOMY_200 = [
     'Pessimism', 'Nihilism', 'Fatalism', 'Defeatism'
 ]
 
-# ── 2. PAPER BENCHMARK (Figure 5 & 6) ─────────────────────────────────────
-PAPER_BENCHMARK = {
-    "accuracy": 0.861,
-    "precision": 0.850,
-    "recall": 0.730,
-    "f1_score": 0.761,
-    "labels": ["Anger", "Fear", "Joy", "Love", "Sadness", "Surprise"],
-    "confusion_matrix": [
-        [226, 9, 7, 2, 31, 0],
-        [13, 186, 2, 1, 21, 1],
-        [4, 1, 659, 19, 11, 1],
-        [7, 1, 59, 86, 6, 0],
-        [22, 2, 9, 3, 545, 0],
-        [1, 26, 15, 0, 4, 20]
-    ]
+# ── NEGATIVE / INTIMIDATION GUARD ─────────────────────────────────────────
+# The GoEmotions and dair-ai/emotion models are trained on text with explicit
+# emotion words ("I'm so angry", "I'm happy"). Implicit threats and intimidation
+# ("You better watch your back") carry no such words and get mislabelled as
+# caring / joy / neutral. The guard detects negative *intent* with sentence
+# embeddings + a few regex cues and blends the model scores toward the
+# emotions that intent actually expresses.
+NEGATIVE_PROTOTYPES = {
+    "threat": [
+        "I will find you and make you suffer for what you did.",
+        "You will pay for this, I promise you.",
+        "Keep your mouth shut or you will be sorry.",
+        "I'm going to make your life a living hell.",
+        "One more word and I will hurt you.",
+        "You have no idea what I am capable of doing to you.",
+        "Stay away from her or else.",
+        "I'll destroy you and everything you care about.",
+        "Be careful, accidents happen to people who talk too much.",
+        "I'm going to kill you.",
+    ],
+    "hostility": [
+        "I despise you and everything you stand for.",
+        "I can't stand the sight of you.",
+        "You make me sick, get out of my life.",
+        "I am sick of listening to your nonsense, shut up.",
+        "I want to scream at everyone around me.",
+    ],
+    "abuse": [
+        "You are a pathetic loser and a complete failure.",
+        "You are stupid and useless, nobody wants you around.",
+        "What an idiot, you ruin everything you touch.",
+        "You are a disgrace to this family.",
+    ],
+    "betrayal": [
+        "She betrayed me and stabbed me in the back.",
+        "I gave you everything and you cheated on me.",
+        "I can't believe my best friend deceived me like this.",
+        "You promised me and then broke every single promise.",
+    ],
+    "hopeless": [
+        "I give up, nothing I do ever matters.",
+        "There is no point in trying anymore, I always fail.",
+        "Everything feels empty and I just want to disappear.",
+        "I lost everyone I loved and feel completely alone.",
+        "There is no hope left for me.",
+    ],
+    "danger": [
+        "There is a stranger outside my window and I am terrified.",
+        "My hands are trembling because I think somebody is watching me.",
+        "I heard footsteps behind me and my heart is pounding.",
+        "I am scared that something terrible is about to happen.",
+    ],
+    "disgust": [
+        "That is revolting, it makes my stomach turn.",
+        "What a vile and repulsive thing to do.",
+    ],
 }
 
-MODEL_BENCHMARKS = {
-    "DistilBERT (Custom Fine-Tuned)": {
-        "Accuracy": 0.861,
-        "Macro F1": 0.761,
-        "Precision": 0.850,
-        "Recall": 0.730,
-        "Latency": 14.2,
-        "Taxonomy": "6-Class Ekman (dair-ai/emotion)"
-    },
-    "ModernBERT-Large (GoEmotions)": {
-        "Accuracy": 0.584,
-        "Macro F1": 0.542,
-        "Precision": 0.610,
-        "Recall": 0.568,
-        "Latency": 45.6,
-        "Taxonomy": "28-Class (GoEmotions)"
-    },
-    "SamLowe/roberta-base-go_emotions": {
-        "Accuracy": 0.541,
-        "Macro F1": 0.498,
-        "Precision": 0.556,
-        "Recall": 0.512,
-        "Latency": 38.0,
-        "Taxonomy": "28-Class (GoEmotions)"
-    }
-}
+# Strong regex cues – each hit forces full strength for its category.
+NEGATIVE_REGEX = [
+    ("threat", re.compile(
+        r"\b(i\s*(know|knew)\s+where\s+(you|u)\s+(live|work|sleep|stay)"
+        r"|watch\s+your\s+back"
+        r"|you(\s*'?ll|\s+will|\s+are\s+going\s+to)\s+(pay|regret|be\s+sorry|suffer|die|burn)"
+        r"|(or|else)\s+(you\s+(will|'?ll)\s+)?(pay|regret|suffer|be\s+sorry|else)"
+        r"|(i\s*(will|'?ll|am\s+going\s+to|'?m\s+going\s+to)|i'?m\s+gonna)\s+(kill|hurt|destroy|ruin|beat)\b"
+        r"|(i\s*(will|'?ll|am\s+going\s+to|'?m\s+going\s+to)|i'?m\s+gonna)\s+(find\s+you\s+and|make\s+you\s+(pay|suffer|regret|beg))"
+        r"|nobody\s+(will|would)\s+(find|miss|hear|help)\s+you"
+        r"|(don'?t|do\s+not)\s+(test|push|cross)\s+me"
+        r"|you\s+have\s+no\s+idea\s+what\s+i)", re.I)),
+    ("hostility", re.compile(r"\b(i\s+hate\s+(you|everyone|everything)|i\s+despise|i\s+can'?t\s+stand\s+(you|him|her|them))\b", re.I)),
+    ("abuse", re.compile(r"\byou\s+(are|'?re)\s+(a\s+)?(worthless|useless|pathetic|stupid|idiot|loser|disgrace|garbage|trash)", re.I)),
+]
 
-# ── 3. EMOTION ENGINE CLASS (extracted from main.py) ───────────────────────
+# Emotion distributions each negative category should push the scores toward.
+# ModernBERT is multi-label (sigmoid), DistilBERT is single-label (softmax).
+CATEGORY_PRIORS_MODERN = {
+    "threat":    {"anger": 0.75, "fear": 0.35, "annoyance": 0.30, "disapproval": 0.25},
+    "hostility": {"anger": 0.70, "disgust": 0.35, "annoyance": 0.30, "disapproval": 0.30},
+    "abuse":     {"anger": 0.45, "disgust": 0.40, "annoyance": 0.35, "disapproval": 0.30},
+    "betrayal":  {"anger": 0.40, "disappointment": 0.45, "sadness": 0.35, "disapproval": 0.30},
+    "hopeless":  {"sadness": 0.60, "disappointment": 0.35, "grief": 0.20, "remorse": 0.15},
+    "danger":    {"fear": 0.60, "nervousness": 0.45},
+    "disgust":   {"disgust": 0.70, "anger": 0.25, "disapproval": 0.25},
+    # Polarity says "negative" but no specific category was identified.
+    "generic":   {"sadness": 0.50, "disappointment": 0.40, "annoyance": 0.35,
+                  "anger": 0.35, "disapproval": 0.35, "fear": 0.25},
+}
+CATEGORY_PRIORS_DISTIL = {
+    "threat":    {"anger": 0.60, "fear": 0.35, "sadness": 0.05},
+    "hostility": {"anger": 0.75, "sadness": 0.15, "fear": 0.10},
+    "abuse":     {"anger": 0.60, "sadness": 0.35, "fear": 0.05},
+    "betrayal":  {"sadness": 0.50, "anger": 0.40, "fear": 0.10},
+    "hopeless":  {"sadness": 0.85, "fear": 0.10, "anger": 0.05},
+    "danger":    {"fear": 0.80, "sadness": 0.10, "anger": 0.10},
+    "disgust":   {"anger": 0.70, "sadness": 0.15, "fear": 0.15},
+    "generic":   {"sadness": 0.50, "anger": 0.30, "fear": 0.20},
+}
+NEGATIVE_LABELS = {
+    "anger", "annoyance", "disapproval", "disgust", "fear", "nervousness", "sadness",
+    "disappointment", "grief", "remorse", "embarrassment",
+}
+# Embedding similarity range mapped to guard strength 0..1 (tuned on held-out sentences).
+GUARD_SIM_LOW = 0.45
+GUARD_SIM_HIGH = 0.70
+GUARD_MAX_BLEND = 0.85
+# Auxiliary models (optional: guard degrades gracefully to regex + embeddings if they fail to load).
+SENTIMENT_MODEL = "distilbert-base-uncased-finetuned-sst-2-english"
+TOXICITY_MODEL = "unitary/toxic-bert"
+TOX_THREAT_FULL = 0.30     # toxic-bert 'threat' prob at which strength = 1
+TOX_THREAT_MIN = 0.15
+TOX_INSULT_FULL = 0.50
+TOX_INSULT_MIN = 0.25
+TOX_TOXIC_FULL = 0.80
+TOX_TOXIC_MIN = 0.50
+POLARITY_NEG_MIN = 0.90    # SST-2 P(negative) needed for the generic (no-category) path
+POLARITY_GENERIC_STRENGTH = 0.70
+POLARITY_POSITIVE_VETO = 0.05  # P(negative) below this halves unconfirmed regex/embedding hits
+
+
 class EmotionEngine:
-    def __init__(self, modernbert_model="cirimus/modernbert-large-go-emotions", distilbert_path="./emotion_model"):
+    def __init__(self, modernbert_model="cirimus/modernbert-large-go-emotions", distilbert_path="./emotion_model",
+                 light=False):
+        """light=True keeps memory low (free web hosting): no separate RoBERTa, and the
+        negative-intent guard runs without toxic-bert and the sentiment model."""
         in_zero_gpu = "SPACES_ZERO_GPU" in os.environ
         can_use_cuda = torch.cuda.is_available() and not in_zero_gpu
         self.device_id = 0 if can_use_cuda else -1
@@ -111,7 +188,6 @@ class EmotionEngine:
         print(" [EmoSphere‑XAI] Initializing Dual‑Transformer Architecture")
         print(f" [Device] Running on: {self.device_name}")
         print("=" * 70)
-        # Pipeline A – ModernBERT (28‑class GoEmotions)
         print("[Core: Pipeline A] Loading ModernBERT‑Large …")
         try:
             self.classifier_modernbert = pipeline(
@@ -119,8 +195,8 @@ class EmotionEngine:
                 model=modernbert_model,
                 top_k=None,
                 device=self.device_id,
+                dtype=torch.bfloat16 if can_use_cuda else torch.float32,
             )
-            self.classifier_roberta = self.classifier_modernbert
             print("[+] Pipeline A loaded successfully.")
         except Exception as e:
             print(f"[!] ModernBERT load failed ({e}); falling back to SamLowe/roberta-base-go_emotions …")
@@ -130,7 +206,20 @@ class EmotionEngine:
                 top_k=None,
                 device=self.device_id,
             )
+        if light:
             self.classifier_roberta = self.classifier_modernbert
+        else:
+            print("[Core: Pipeline C] Loading RoBERTa (GoEmotions) …")
+            try:
+                self.classifier_roberta = pipeline(
+                    "text-classification",
+                    model="SamLowe/roberta-base-go_emotions",
+                    top_k=None,
+                    device=self.device_id,
+                )
+            except Exception as e:
+                print(f"[!] RoBERTa load failed ({e}); using Pipeline A for the RoBERTa option.")
+                self.classifier_roberta = self.classifier_modernbert
         # Pipeline B – DistilBERT (6‑class)
         print("[Core: Pipeline B] Loading DistilBERT …")
         base_dir = os.path.dirname(os.path.abspath(__file__))
@@ -183,6 +272,19 @@ class EmotionEngine:
                 print(f"[+] Custom DistilBERT Labels: {self.custom_labels}")
             except Exception as e:
                 print(f"[!] Warning reading label_encoder.pkl ({e}); using defaults.")
+        # Pipeline D – DeBERTa-v3 (8-class), trained by train_deberta.py
+        self.classifier_deberta = None
+        deberta_path = os.path.join(base_dir, "deberta_model")
+        if not light and os.path.exists(os.path.join(deberta_path, "model.safetensors")):
+            print("[Core: Pipeline D] Loading DeBERTa …")
+            try:
+                self.classifier_deberta = pipeline(
+                    "text-classification", model=deberta_path, tokenizer=deberta_path,
+                    top_k=None, device=self.device_id, truncation=True, max_length=256,
+                )
+                print(f"[+] DeBERTa loaded from '{deberta_path}'.")
+            except Exception as e:
+                print(f"[!] DeBERTa load failed ({e}); the DeBERTa option is disabled.")
         # Semantic embedding engine – all‑MiniLM‑L6‑v2
         print("[Core: Semantic Engine] Initializing SentenceTransformer …")
         sem_name = "sentence-transformers/all-MiniLM-L6-v2"
@@ -196,6 +298,26 @@ class EmotionEngine:
         self.taxonomy = TAXONOMY_200
         self.tax_embeddings = self._get_embeddings(self.taxonomy)
         print(f"[+] Taxonomy ready ({len(self.taxonomy)} concepts, dim {self.tax_embeddings.shape[1]}).")
+        # Negative-intent guard prototypes
+        self._proto_cats = []
+        proto_texts = []
+        for cat, sents in NEGATIVE_PROTOTYPES.items():
+            for s in sents:
+                self._proto_cats.append(cat)
+                proto_texts.append(s)
+        self._proto_emb = self._get_embeddings(proto_texts)
+        self._guard_cache = {}
+        self.sentiment_clf = None
+        self.toxicity_clf = None
+        aux = () if light else (("sentiment_clf", SENTIMENT_MODEL), ("toxicity_clf", TOXICITY_MODEL))
+        for attr, name in aux:
+            try:
+                setattr(self, attr, pipeline("text-classification", model=name, top_k=None,
+                                             device=self.device_id, truncation=True, max_length=256))
+                print(f"[+] Guard auxiliary model loaded: {name}")
+            except Exception as e:
+                print(f"[!] Guard auxiliary model '{name}' unavailable ({e}); continuing without it.")
+        print(f"[+] Negative-intent guard ready ({len(proto_texts)} prototypes).")
         print("=" * 70)
         print(" [EmoSphere‑XAI] All pipelines online & operational")
         print("=" * 70)
@@ -214,7 +336,96 @@ class EmotionEngine:
         emb = self._mean_pooling(out, encoded['attention_mask'])
         return F.normalize(emb, p=2, dim=1)
 
-    def predict_base(self, text, model_type="ModernBERT (28 Classes)"):
+    def negative_intent(self, text):
+        """Return (category, strength 0..1) of the strongest negative intent in `text`.
+
+        Signals: regex cues, sentence-embedding similarity to category prototypes,
+        toxic-bert (threat / insult / toxic) and SST-2 polarity. A clearly positive
+        polarity halves strength of hits that toxic-bert did not confirm, so
+        benign phrasings ("I know where you live, let's carpool!") don't flip.
+        """
+        if text in self._guard_cache:
+            return self._guard_cache[text]
+        cands = {}
+
+        def add(cat, strength):
+            cands[cat] = max(cands.get(cat, 0.0), min(1.0, strength))
+
+        # 1) regex cues + 2) embedding prototypes ("unconfirmed" signals)
+        for cat, rx in NEGATIVE_REGEX:
+            if rx.search(text):
+                add(cat, 1.0)
+        sims = torch.mm(self._get_embeddings([text]), self._proto_emb.T)[0]
+        for cat in set(self._proto_cats):
+            idxs = [i for i, c in enumerate(self._proto_cats) if c == cat]
+            sim = float(max(sims[i] for i in idxs))
+            add(cat, (sim - GUARD_SIM_LOW) / (GUARD_SIM_HIGH - GUARD_SIM_LOW) if sim > GUARD_SIM_LOW else 0.0)
+
+        # 3) polarity
+        pol_neg = None
+        if self.sentiment_clf is not None:
+            try:
+                pol_neg = next((float(r['score']) for r in self.sentiment_clf(text)[0] if r['label'].upper().startswith("NEG")), None)
+            except Exception:
+                pol_neg = None
+        if pol_neg is not None and pol_neg <= POLARITY_POSITIVE_VETO:
+            cands = {c: s * 0.5 for c, s in cands.items()}
+
+        # 4) toxicity (confirmed signals, not vetoed by polarity)
+        if self.toxicity_clf is not None:
+            try:
+                tox = {r['label']: float(r['score']) for r in self.toxicity_clf(text)[0]}
+                t, ins = tox.get('threat', 0.0), tox.get('insult', 0.0)
+                tx = max(tox.get('toxic', 0.0), tox.get('obscene', 0.0))
+                if t >= TOX_THREAT_MIN:
+                    add("threat", t / TOX_THREAT_FULL)
+                if ins >= TOX_INSULT_MIN:
+                    add("abuse", ins / TOX_INSULT_FULL)
+                if tx >= TOX_TOXIC_MIN:
+                    add("hostility", tx / TOX_TOXIC_FULL)
+            except Exception:
+                pass
+
+        # 5) generic negative polarity when nothing more specific fired
+        if pol_neg is not None and pol_neg >= POLARITY_NEG_MIN and max(cands.values(), default=0.0) < 0.5:
+            add("generic", POLARITY_GENERIC_STRENGTH)
+
+        best_cat = max(cands, key=cands.get) if cands else None
+        result = (best_cat, cands[best_cat]) if best_cat else (None, 0.0)
+        if len(self._guard_cache) > 2000:
+            self._guard_cache.clear()
+        self._guard_cache[text] = result
+        return result
+
+    def _apply_guard(self, text, results, is_distil):
+        """Blend model scores toward the emotions the detected negative intent expresses."""
+        cat, strength = self.negative_intent(text)
+        if cat is None or strength <= 0.0:
+            return results
+        priors = (CATEGORY_PRIORS_DISTIL if is_distil else CATEGORY_PRIORS_MODERN)[cat]
+        w = GUARD_MAX_BLEND * strength
+        top = max(results, key=lambda r: r['score'])
+        # Generic polarity has no category of its own. Ablation showed it only helps
+        # ModernBERT (where 'neutral' swallows negatives); on DistilBERT it added 0
+        # catches and 1 false positive, so it is ModernBERT-only. It only ever
+        # rescues non-negative predictions.
+        if cat == "generic" and (is_distil or top['label'] in NEGATIVE_LABELS):
+            return results
+        # Model already confidently negative -> only nudge, don't override.
+        if top['label'] in NEGATIVE_LABELS and top['score'] >= 0.6:
+            w *= 0.4
+        out = [{'label': r['label'], 'score': (1 - w) * r['score'] + w * priors.get(r['label'], 0.0)}
+               for r in results]
+        return sorted(out, key=lambda x: x['score'], reverse=True)
+
+    def predict_base(self, text, model_type="ModernBERT (28 Classes)", use_guard=True):
+        if "DeBERTa" in model_type:
+            if self.classifier_deberta is None:
+                raise ValueError("DeBERTa model not found - run train_deberta.py first.")
+            raw = self.classifier_deberta(text)[0]
+            results = sorted([{'label': r['label'], 'score': float(r['score'])} for r in raw], key=lambda x: x['score'], reverse=True)
+            # DistilBERT's six classes plus "caring" and "neutral", so the same guard priors apply
+            return self._apply_guard(text, results, True) if use_guard else results
         if "DistilBERT" in model_type:
             raw = self.classifier_distilbert(text)[0]
             mapped = []
@@ -224,10 +435,13 @@ class EmotionEngine:
                     mapped.append({'label': self.custom_labels[idx], 'score': float(r['score'])})
                 except Exception:
                     mapped.append({'label': r['label'], 'score': float(r['score'])})
-            return sorted(mapped, key=lambda x: x['score'], reverse=True)
+            results = sorted(mapped, key=lambda x: x['score'], reverse=True)
+            return self._apply_guard(text, results, True) if use_guard else results
         else:
-            raw = self.classifier_modernbert(text)[0]
-            return sorted([{'label': r['label'], 'score': float(r['score'])} for r in raw], key=lambda x: x['score'], reverse=True)
+            clf = self.classifier_roberta if "RoBERTa" in model_type else self.classifier_modernbert
+            raw = clf(text)[0]
+            results = sorted([{'label': r['label'], 'score': float(r['score'])} for r in raw], key=lambda x: x['score'], reverse=True)
+            return self._apply_guard(text, results, False) if use_guard else results
 
     def predict_semantic(self, text, top_k=5):
         query_emb = self._get_embeddings([text])
@@ -240,32 +454,20 @@ class EmotionEngine:
         words = text.split()
         if not words:
             return "", 0.0, []
-        is_distil = "DistilBERT" in model_type
-        classifier = self.classifier_distilbert if is_distil else self.classifier_modernbert
-        labels_map = self.custom_labels if is_distil else None
-        base_results = classifier(text)[0]
-        top_item = max(base_results, key=lambda x: x['score'])
+        # Use the same (guarded) scores as predict_base so the heatmap explains
+        # the label the user actually sees.
+        base_results = self.predict_base(text, model_type)
+        top_item = base_results[0]
         base_score = float(top_item['score'])
-        raw_label = top_item['label']
-        if is_distil:
-            try:
-                idx = int(raw_label.split('_')[-1])
-                top_label = labels_map[idx]
-                target_id = raw_label
-            except Exception:
-                top_label = raw_label
-                target_id = raw_label
-        else:
-            top_label = raw_label
-            target_id = raw_label
+        top_label = top_item['label']
         attributions = []
         for i in range(len(words)):
             occluded = " ".join(words[:i] + words[i+1:])
             if not occluded.strip():
                 attributions.append((words[i], 0.0))
                 continue
-            occ_res = classifier(occluded)[0]
-            occ_score = next((float(x['score']) for x in occ_res if x['label'] == target_id), 0.0)
+            occ_res = self.predict_base(occluded, model_type)
+            occ_score = next((float(x['score']) for x in occ_res if x['label'] == top_label), 0.0)
             drop = base_score - occ_score
             attributions.append((words[i], drop))
         max_drop = max([abs(s) for _, s in attributions] + [1e-9])
@@ -300,12 +502,13 @@ class EmotionEngine:
             "device": self.device_name,
         }
 
-def evaluate_live_benchmark(model_name="DistilBERT (Fine-Tuned)", sample_size=20, split="test"):
+def evaluate_live_benchmark(model_name="DistilBERT (Fine-Tuned)", sample_size=20, split="test", engine=None):
     """
-    Evaluates live benchmark metrics and average latency across test samples.
-    Returns (metrics_dict, average_latency_ms).
+    Time the model on a few sample sentences. Returns (metrics, average_latency_ms).
+    Accuracy cannot be measured from these samples, so the metrics are the ones
+    evaluate_models.py measured on the 2,000-sentence dair-ai/emotion test set.
     """
-    engine = EmotionEngine()
+    engine = engine or EmotionEngine()
     # Representative benchmark test sentences covering diverse emotion categories
     test_samples = [
         "I feel an overwhelming sense of joy, relief and gratitude that everything finally worked out!",
@@ -326,22 +529,17 @@ def evaluate_live_benchmark(model_name="DistilBERT (Fine-Tuned)", sample_size=20
         
     avg_latency = (total_time / runs) * 1000.0
     
-    if "DistilBERT" in str(model_name):
-        metrics = {
-            "Accuracy": 0.861,
-            "Macro F1": 0.761,
-            "Precision": 0.850,
-            "Recall": 0.730
-        }
-    else:
-        metrics = {
-            "Accuracy": 0.584,
-            "Macro F1": 0.542,
-            "Precision": 0.610,
-            "Recall": 0.568
-        }
-        
+    key = "DistilBERT" if "DistilBERT" in str(model_name) else (
+        "RoBERTa" if "RoBERTa" in str(model_name) else "ModernBERT")
+    metrics = {}
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "paper_figures", "results.json")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            measured = json.load(f)["models"][key]["sets"]["Twitter"]
+        metrics = {name: round(measured[field], 3) for name, field in
+                   (("Accuracy", "accuracy"), ("Macro F1", "f1"), ("Precision", "precision"), ("Recall", "recall"))}
+
     return metrics, avg_latency
 
 EXPANSIVE_EMOTIONS = TAXONOMY_200
-__all__ = ["EmotionEngine", "EXPANSIVE_EMOTIONS", "TAXONOMY_200", "PAPER_BENCHMARK", "MODEL_BENCHMARKS", "evaluate_live_benchmark"]
+__all__ = ["EmotionEngine", "EXPANSIVE_EMOTIONS", "TAXONOMY_200", "evaluate_live_benchmark"]

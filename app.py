@@ -5,7 +5,7 @@ A state-of-the-art research-grade UI utilizing dual model backbones
 (ModernBERT-Large GoEmotions & custom fine-tuned DistilBERT), SentenceTransformers
 for 200+ open-vocabulary emotion semantic expansion, and real-time occlusion-based XAI.
 Features interactive session history logging, architecture ledger, and interactive
-research benchmark evaluation matrix reproducing Figure 5 and Figure 6 from the paper.
+benchmark evaluation matrix measured by evaluate_models.py.
 """
 
 import os
@@ -24,13 +24,25 @@ if sys.platform.startswith('win'):
 
 import gradio as gr
 import plotly.graph_objects as go
-from core_engine import EmotionEngine, PAPER_BENCHMARK, evaluate_live_benchmark
+from core_engine import EmotionEngine
+import report_tabs
 
 # Initialize the heavy ML engine
 engine = EmotionEngine()
 
 # Session history state container
 HISTORY_LOG = []
+
+# One fixed chart colour per emotion (28 GoEmotions labels and the custom models)
+EMOTION_COLORS = {
+    "admiration": "#f59e0b", "amusement": "#fbbf24", "anger": "#ef4444", "annoyance": "#f97316",
+    "approval": "#22c55e", "caring": "#f472b6", "confusion": "#a78bfa", "curiosity": "#0ea5e9",
+    "desire": "#d946ef", "disappointment": "#64748b", "disapproval": "#e11d48", "disgust": "#65a30d",
+    "embarrassment": "#fb7185", "excitement": "#ea580c", "fear": "#7c3aed", "gratitude": "#14b8a6",
+    "grief": "#4338ca", "joy": "#eab308", "love": "#db2777", "nervousness": "#9333ea",
+    "neutral": "#94a3b8", "optimism": "#10b981", "pride": "#ca8a04", "realization": "#84cc16",
+    "relief": "#2dd4bf", "remorse": "#6366f1", "sadness": "#2563eb", "surprise": "#06b6d4",
+}
 
 def build_history_html():
     if not HISTORY_LOG:
@@ -79,15 +91,8 @@ def clear_history():
     HISTORY_LOG = []
     return build_history_html()
 
-try:
-    import spaces
-    gpu_decorator = spaces.GPU
-except ImportError:
-    def gpu_decorator(func):
-        return func
 
 # ── Inference Logic ──────────────────────────────────────────────────────────
-@gpu_decorator
 def process_text(text: str, model_type: str, vis_mode: str = "Donut Distribution Chart"):
     if not text or not text.strip():
         # Empty input state
@@ -107,6 +112,8 @@ def process_text(text: str, model_type: str, vis_mode: str = "Donut Distribution
 
     labels = [r['label'].capitalize() for r in top_classes]
     scores = [r['score'] for r in top_classes]
+    # Same percentage the donut chart shows for its largest slice
+    main_share = scores[0] / (sum(scores) or 1.0)
 
     # Calculate Information Entropy (Uncertainty) in nats
     entropy = -sum([r['score'] * math.log(r['score'] + 1e-9) for r in base_results])
@@ -120,109 +127,66 @@ def process_text(text: str, model_type: str, vis_mode: str = "Donut Distribution
     latency_ms = (time.time() - start_time) * 1000
 
     # ── Donut / Pie Chart (Plotly - Replicating Paper Figure 3) ──────────────
-    pie_colors = [
-        '#4f46e5', '#ef4444', '#10b981', '#a855f7', '#f97316', 
-        '#06b6d4', '#ec4899', '#84cc16', '#eab308', '#64748b'
-    ]
+    colors = [EMOTION_COLORS.get(l.lower(), '#6366f1') for l in labels]
+    percents = [sc / (sum(scores) or 1.0) * 100 for sc in scores]
+
     fig_pie = go.Figure(data=[go.Pie(
         labels=labels,
-        values=scores,
-        hole=0.45,  # Donut hole matching Figure 3
-        textinfo='label+percent',
-        insidetextorientation='radial',
-        marker=dict(
-            colors=pie_colors[:len(labels)],
-            line=dict(color='#ffffff', width=2)
-        ),
-        hoverinfo='label+percent+value',
-        textfont=dict(family="Inter", size=12)
+        values=percents,
+        hole=0.62,
+        sort=False,
+        direction='clockwise',
+        pull=[0.05] + [0] * (len(labels) - 1),  # lift the main emotion
+        texttemplate='%{value:.1f}%',
+        textposition='inside',
+        insidetextorientation='horizontal',
+        marker=dict(colors=colors, line=dict(color='#ffffff', width=4)),
+        hovertemplate='<b>%{label}</b><br>%{value:.1f}%<extra></extra>',
     )])
     fig_pie.update_layout(
         paper_bgcolor='rgba(0,0,0,0)',
         plot_bgcolor='rgba(0,0,0,0)',
-        font=dict(color='#1e293b', family="Inter"),
-        margin=dict(l=20, r=20, t=30, b=20),
-        height=400,
+        font=dict(color='#1e293b', family="Inter, Segoe UI, Arial, sans-serif"),
+        margin=dict(l=10, r=10, t=20, b=10),
+        height=420,
+        uniformtext=dict(minsize=11, mode='hide'),
         showlegend=True,
-        legend=dict(
-            orientation="h",
-            yanchor="bottom",
-            y=-0.25,
-            xanchor="center",
-            x=0.5,
-            font=dict(size=11, family="Inter")
-        )
+        legend=dict(orientation="h", yanchor="top", y=-0.02, xanchor="center", x=0.5,
+                    font=dict(size=12, family="Inter, Segoe UI, Arial, sans-serif")),
+        annotations=[dict(
+            text=f"<b>{labels[0]}</b><br>{percents[0]:.1f}%",
+            x=0.5, y=0.5, xref="paper", yref="paper", showarrow=False,
+            font=dict(size=19, color=colors[0], family="Inter, Segoe UI, Arial, sans-serif"),
+        )],
+        hoverlabel=dict(bgcolor="#ffffff", font_color="#0f172a", bordercolor="#cbd5e1"),
     )
 
     # ── Radar Chart (Plotly) ─────────────────────────────────────────────────
-    fig = go.Figure()
-    
-    # Outer Glow Effect
-    fig.add_trace(go.Scatterpolar(
-        r=[s + 0.02 for s in scores] + [scores[0] + 0.02],
-        theta=labels + [labels[0]],
-        mode='lines',
-        line=dict(color='rgba(124, 58, 237, 0.15)', width=8),
-        hoverinfo='none',
-        showlegend=False
-    ))
-
-    # Main Emotion Trace
-    hover_text = [f"<b>{l}</b><br>Intensity: {s*100:.1f}%" for l, s in zip(labels, scores)]
-    hover_text.append(hover_text[0])
-
-    fig.add_trace(go.Scatterpolar(
-        r=scores + [scores[0]],  # Close the polar loop
+    main_rgb = tuple(int(colors[0][i:i + 2], 16) for i in (1, 3, 5))
+    fig = go.Figure(go.Scatterpolar(
+        r=percents + [percents[0]],  # Close the polar loop
         theta=labels + [labels[0]],
         fill='toself',
-        fillcolor='rgba(124, 58, 237, 0.3)',  # Vibrant violet tint
+        fillcolor=f'rgba({main_rgb[0]}, {main_rgb[1]}, {main_rgb[2]}, 0.18)',
         mode='lines+markers',
-        line=dict(color='#7c3aed', width=3),
-        marker=dict(
-            size=10, 
-            color='#ffffff', 
-            line=dict(color='#7c3aed', width=2.5),
-            symbol='circle'
-        ),
-        name='Emotion Profile',
-        text=hover_text,
-        hoverinfo='text'
+        line=dict(color=colors[0], width=3),
+        marker=dict(size=13, color=colors + [colors[0]], line=dict(color='#ffffff', width=2.5)),
+        hovertemplate='<b>%{theta}</b><br>%{r:.1f}%<extra></extra>',
     ))
-    
     fig.update_layout(
         polar=dict(
-            radialaxis=dict(
-                visible=True, 
-                range=[0, max(0.4, max(scores) * 1.15)],
-                color='#94a3b8', 
-                gridcolor='rgba(203, 213, 225, 0.5)', 
-                gridwidth=1,
-                tickfont=dict(color='#64748b', size=10),
-                tickformat='.0%',
-                showline=False
-            ),
-            angularaxis=dict(
-                color='#1e293b', 
-                gridcolor='rgba(203, 213, 225, 0.5)', 
-                gridwidth=1,
-                tickfont=dict(size=12, family="JetBrains Mono", color='#0f172a'),
-                rotation=90,
-                direction='clockwise'
-            )
+            bgcolor='#f8fafc',
+            radialaxis=dict(visible=True, range=[0, max(40, max(percents) * 1.15)], ticksuffix='%',
+                            gridcolor='#e2e8f0', tickfont=dict(color='#94a3b8', size=10), showline=False),
+            angularaxis=dict(gridcolor='#e2e8f0', linecolor='#cbd5e1', rotation=90, direction='clockwise',
+                             tickfont=dict(size=12, color='#0f172a', family="Inter, Segoe UI, Arial, sans-serif")),
         ),
         paper_bgcolor='rgba(0,0,0,0)',
-        plot_bgcolor='rgba(0,0,0,0)',
-        font=dict(color='#1e293b', family="Inter"),
-        margin=dict(l=60, r=60, t=40, b=40),
-        height=400,
+        font=dict(color='#1e293b', family="Inter, Segoe UI, Arial, sans-serif"),
+        margin=dict(l=70, r=70, t=40, b=40),
+        height=420,
         showlegend=False,
-        hoverlabel=dict(
-            bgcolor="#1e293b",
-            font_size=13,
-            font_family="Inter",
-            font_color="#ffffff",
-            bordercolor="#1e293b"
-        )
+        hoverlabel=dict(bgcolor="#ffffff", font_color="#0f172a", bordercolor="#cbd5e1"),
     )
 
     # ── XAI HTML Output Builder ──────────────────────────────────────────────
@@ -264,12 +228,12 @@ def process_text(text: str, model_type: str, vis_mode: str = "Donut Distribution
             </div>
             
             <div style="margin-bottom:22px;">
-                <div style="font-size:10px; color:#475569; letter-spacing:1px; margin-bottom:6px; font-weight:600;">NUANCED SEMANTIC PROXIMITY</div>
+                <div style="font-size:10px; color:#475569; letter-spacing:1px; margin-bottom:6px; font-weight:600;">MAIN EMOTION</div>
                 <div style="font-size:26px; font-weight:800; color:#7c3aed; text-transform:uppercase; letter-spacing:0.5px; text-shadow: 0 0 10px rgba(124, 58, 237, 0.05);">
-                    {nuanced_label}
+                    {top_label}
                 </div>
                 <div style="font-size:12px; color:#64748b; font-family:'JetBrains Mono'; margin-top:2px;">
-                    Cosine Proximity: <span style="color:#7c3aed; font-weight:600;">{sem_score:.4f}</span>
+                    Chart share: <span style="color:#7c3aed; font-weight:600;">{(main_share*100):.1f}%</span>
                 </div>
             </div>
 
@@ -290,9 +254,9 @@ def process_text(text: str, model_type: str, vis_mode: str = "Donut Distribution
 
             <div style="margin-bottom:22px; display:grid; grid-template-columns: 1fr 1fr; gap:15px;">
                 <div>
-                    <div style="font-size:10px; color:#475569; letter-spacing:1px; margin-bottom:4px; font-weight:600;">PREDICTION HEAD</div>
+                    <div style="font-size:10px; color:#475569; letter-spacing:1px; margin-bottom:4px; font-weight:600;">RELATED WORD (SIMILARITY)</div>
                     <div style="font-size:14px; font-weight:700; color:#1e293b; font-family:'JetBrains Mono';">
-                        {(base_score*100):.1f}% <span style="font-size:11px; font-weight:normal; color:#64748b;">({top_label.upper()})</span>
+                        {nuanced_label} <span style="font-size:11px; font-weight:normal; color:#64748b;">({sem_score:.2f})</span>
                     </div>
                 </div>
                 <div>
@@ -317,7 +281,7 @@ def process_text(text: str, model_type: str, vis_mode: str = "Donut Distribution
         "timestamp": now,
         "text": text,
         "model": model_type.split()[0],
-        "emotion": f"{top_label.capitalize()} ({(base_score*100):.1f}%)",
+        "emotion": f"{top_label.capitalize()} ({(main_share*100):.1f}%)",
         "semantic": nuanced_label,
         "entropy": f"{entropy:.3f}"
     }
@@ -325,52 +289,6 @@ def process_text(text: str, model_type: str, vis_mode: str = "Donut Distribution
 
     active_fig = fig_pie if "Donut" in vis_mode else fig
     return active_fig, (fig_pie, fig), xai_html, diag_html, build_history_html()
-
-# ── Build Confusion Matrix HTML (High Performance, Never Freezes) ────────────
-def build_confusion_matrix_html():
-    cm = PAPER_BENCHMARK["confusion_matrix"]
-    labels = PAPER_BENCHMARK["labels"]
-    row_sums = [sum(row) for row in cm]
-    max_val = max(max(r) for r in cm)
-    
-    html = """
-    <div style="font-family:'Inter', sans-serif; background:#ffffff; border:1px solid #cbd5e1; border-radius:12px; padding:20px; box-shadow:0 4px 12px rgba(0,0,0,0.03); overflow-x:auto;">
-        <div style="margin-bottom:14px; font-weight:700; color:#0f172a; font-size:13px; text-transform:uppercase; letter-spacing:0.8px;">
-            Confusion Matrix: DistilBERT on dair-ai/emotion (N=2,000 Test Set)
-        </div>
-        <table style="width:100%; border-collapse:collapse; text-align:center; font-size:12px; font-family:'JetBrains Mono';">
-            <thead>
-                <tr style="background:#f1f5f9; color:#475569; font-size:11px; text-transform:uppercase;">
-                    <th style="padding:10px 8px; border:1px solid #cbd5e1;">True \\ Pred</th>
-    """
-    for l in labels:
-        html += f'<th style="padding:10px 8px; border:1px solid #cbd5e1;">{l}</th>'
-    html += '<th style="padding:10px 8px; border:1px solid #cbd5e1; background:#e2e8f0; color:#0f172a;">Accuracy</th></tr></thead><tbody>'
-    
-    for i, row in enumerate(cm):
-        tot = row_sums[i]
-        diag = row[i]
-        pct = (diag / tot * 100) if tot > 0 else 0
-        html += f'<tr><td style="font-weight:700; background:#f8fafc; border:1px solid #cbd5e1; color:#0f172a; padding:8px;">{labels[i]}</td>'
-        for j, val in enumerate(row):
-            intensity = val / max_val
-            alpha = max(0.04, intensity * 0.85) if val > 0 else 0.02
-            bg = f'rgba(37, 99, 235, {alpha:.2f})'
-            text_color = '#ffffff' if intensity > 0.4 else '#0f172a'
-            cell_pct = (val / tot * 100) if tot > 0 else 0
-            html += f'<td style="background:{bg}; color:{text_color}; border:1px solid #cbd5e1; padding:8px 4px;"><b>{val}</b><br><span style="font-size:10px; opacity:0.85;">{cell_pct:.1f}%</span></td>'
-        html += f'<td style="font-weight:700; background:#f0fdf4; border:1px solid #cbd5e1; color:#15803d; padding:8px;">{pct:.1f}%</td></tr>'
-        
-    html += """
-            </tbody>
-        </table>
-        <div style="margin-top:14px; font-size:11px; color:#64748b; display:flex; justify-content:space-between; flex-wrap:wrap; gap:10px;">
-            <span>Benchmark test split: 2,000 samples</span>
-            <span style="font-weight:600; color:#059669;">Overall Accuracy: 86.1% (1,722 / 2,000 Correct)</span>
-        </div>
-    </div>
-    """
-    return html
 
 # ── Gradio Theme Custom Styling (Premium Light Theme) ──────────────────────────
 CSS = """
@@ -480,9 +398,10 @@ with gr.Blocks(title="EmoSphere-XAI | Dual Transformer Emotion Intelligence") as
                         with gr.Column(scale=2):
                             gr.HTML("<h3 style='margin-top:5px; margin-bottom:5px; font-size:13px; color:#475569; text-transform:uppercase; letter-spacing:1.5px; font-weight:700;'>Model Backbone Architecture</h3>")
                             model_choice = gr.Radio(
-                                choices=["ModernBERT (28 Classes)", "DistilBERT (Custom)", "RoBERTa (28 Classes)"],
+                                choices=["ModernBERT (28 Classes)", "DistilBERT (Custom)", "RoBERTa (28 Classes)"]
+                                        + (["DeBERTa (Custom, 8 Classes)"] if engine.classifier_deberta else []),
                                 value="ModernBERT (28 Classes)",
-                                label="",
+                                label="Model",
                                 show_label=False,
                                 container=False
                             )
@@ -534,46 +453,10 @@ with gr.Blocks(title="EmoSphere-XAI | Dual Transformer Emotion Intelligence") as
             
             with gr.Row():
                 with gr.Column(scale=1):
-                    gr.HTML("""
-                    <div style="font-family:'Inter', sans-serif; background:#ffffff; border:1px solid #cbd5e1; border-radius:12px; padding:20px; box-shadow:0 4px 12px rgba(0,0,0,0.03);">
-                        <h3 style="margin-top:0; color:#0f172a; font-size:14px; text-transform:uppercase; letter-spacing:1px; border-bottom:1px solid #e2e8f0; padding-bottom:10px;">
-                            OVERALL MODEL PERFORMANCE (Fig. 5)
-                        </h3>
-                        <table style="width:100%; border-collapse:collapse; text-align:center; margin-top:15px; font-family:'JetBrains Mono';">
-                            <thead>
-                                <tr style="background:#f1f5f9; color:#475569; font-size:11px; text-transform:uppercase;">
-                                    <th style="padding:10px; border:1px solid #cbd5e1;">ACCURACY</th>
-                                    <th style="padding:10px; border:1px solid #cbd5e1;">PRECISION</th>
-                                    <th style="padding:10px; border:1px solid #cbd5e1;">RECALL</th>
-                                    <th style="padding:10px; border:1px solid #cbd5e1;">F1-SCORE</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                <tr style="font-weight:700; font-size:16px; color:#0f172a;">
-                                    <td style="padding:16px; border:1px solid #cbd5e1; color:#059669;">86.1%</td>
-                                    <td style="padding:16px; border:1px solid #cbd5e1; color:#2563eb;">0.850</td>
-                                    <td style="padding:16px; border:1px solid #cbd5e1; color:#7c3aed;">0.730</td>
-                                    <td style="padding:16px; border:1px solid #cbd5e1; color:#d97706;">0.761</td>
-                                </tr>
-                            </tbody>
-                        </table>
-                        
-                        <div style="margin-top:25px;">
-                            <h4 style="font-size:12px; color:#475569; text-transform:uppercase; letter-spacing:0.5px; margin-bottom:8px;">Class-Level Precision Breakdown</h4>
-                            <div style="font-size:12px; line-height:1.8; color:#334155; font-family:'JetBrains Mono';">
-                                <div>• <b>Joy</b>: 94.8% accuracy (659/695 correct)</div>
-                                <div>• <b>Sadness</b>: 93.8% accuracy (545/581 correct)</div>
-                                <div>• <b>Fear</b>: 83.0% accuracy (186/224 correct)</div>
-                                <div>• <b>Anger</b>: 82.2% accuracy (226/275 correct)</div>
-                                <div>• <b>Love</b>: 54.1% accuracy (86/159 correct)</div>
-                                <div>• <b>Surprise</b>: 30.3% accuracy (20/66 correct)</div>
-                            </div>
-                        </div>
-                    </div>
-                    """)
-                
+                    gr.HTML(report_tabs.performance_html())
                 with gr.Column(scale=1):
-                    matrix_html = gr.HTML(value=build_confusion_matrix_html())
+                    gr.HTML(report_tabs.confusion_html())
+            gr.HTML(report_tabs.comparison_html())
 
         # ── TAB 3: SESSION HISTORY LOGS ────────────────────────────────────────
         with gr.Tab("Session History"):
@@ -601,71 +484,9 @@ with gr.Blocks(title="EmoSphere-XAI | Dual Transformer Emotion Intelligence") as
         with gr.Tab("System Architecture & Ledger"):
             with gr.Row():
                 with gr.Column(scale=1):
-                    gr.HTML("""
-                    <div style="font-family:'Inter', sans-serif; background:linear-gradient(145deg, #ffffff, #f8fafc); padding:24px; border-radius:12px; border:1px solid #cbd5e1; box-shadow: 0 4px 20px rgba(148, 163, 184, 0.05); height:100%;">
-                        <h2 style="color:#2563eb; font-size:18px; font-weight:700; margin-top:0; margin-bottom:15px; border-bottom:1px solid #e2e8f0; padding-bottom:10px;">
-                            How this Model Was Made & Trained
-                        </h2>
-                        
-                        <div style="margin-bottom:20px; font-size:13px; line-height:1.6; color:#475569;">
-                            Our system employs a highly optimized **Dual-Classifier + Open-Vocabulary Expansion** design. Here is the full breakdown of the custom model's design:
-                        </div>
-                        
-                        <div style="background:#f1f5f9; border:1px solid #cbd5e1; padding:15px; border-radius:8px; margin-bottom:20px; font-family:'JetBrains Mono'; font-size:12px; line-height:1.8;">
-                            <strong style="color:#4f46e5;">DISTILBERT BACKBONE & HEAD TRAINING</strong><br>
-                            <span style="color:#64748b;">• Task:</span> <span style="color:#0f172a;">6-Class Emotion Classifier</span><br>
-                            <span style="color:#64748b;">• Optimization:</span> <span style="color:#0f172a;">Backbone Frozen / Head-only Fine-tune</span><br>
-                            <span style="color:#64748b;">• Trainable Params:</span> <span style="color:#0f172a;">595,206 (Head)</span><br>
-                            <span style="color:#64748b;">• Frozen Params:</span> <span style="color:#0f172a;">66,362,880 (Backbone)</span>
-                        </div>
-                        
-                        <h3 style="color:#0f172a; font-size:13px; text-transform:uppercase; letter-spacing:1px; margin-bottom:10px; font-weight:700;">
-                            Academic Training Parameters
-                        </h3>
-                        <table style="width:100%; border-collapse:collapse; font-size:12px; font-family:'JetBrains Mono'; margin-bottom:20px; color:#475569;">
-                            <tr style="border-bottom:1px solid #cbd5e1;"><td style="padding:6px 0; color:#64748b;">Learning Rate</td><td style="text-align:right; color:#0f172a;">1e-3 (AdamW)</td></tr>
-                            <tr style="border-bottom:1px solid #cbd5e1;"><td style="padding:6px 0; color:#64748b;">Batch Size</td><td style="text-align:right; color:#0f172a;">64</td></tr>
-                            <tr style="border-bottom:1px solid #cbd5e1;"><td style="padding:6px 0; color:#64748b;">Backbone</td><td style="text-align:right; color:#0f172a;">DistilBERT</td></tr>
-                            <tr style="border-bottom:1px solid #cbd5e1;"><td style="padding:6px 0; color:#64748b;">Semantic Model</td><td style="text-align:right; color:#0f172a;">all-MiniLM-L6-v2</td></tr>
-                            <tr style="border-bottom:1px solid #cbd5e1;"><td style="padding:6px 0; color:#64748b;">Test Accuracy</td><td style="text-align:right; color:#059669; font-weight:bold;">86.1%</td></tr>
-                        </table>
-                    </div>
-                    """)
+                    gr.HTML(report_tabs.training_html())
                 with gr.Column(scale=1):
-                    gr.HTML("""
-                    <div style="font-family:'Inter', sans-serif; background:linear-gradient(145deg, #ffffff, #f8fafc); padding:24px; border-radius:12px; border:1px solid #cbd5e1; box-shadow: 0 4px 20px rgba(148, 163, 184, 0.05); height:100%;">
-                        <h2 style="color:#7c3aed; font-size:18px; font-weight:700; margin-top:0; margin-bottom:15px; border-bottom:1px solid #e2e8f0; padding-bottom:10px;">
-                            Model Architecture Specs
-                        </h2>
-                        
-                        <div style="margin-bottom:20px;">
-                            <h4 style="margin:0 0 4px 0; font-size:12px; color:#0f172a; text-transform:uppercase; letter-spacing:0.5px;">1. Categorical Supervised Backbones</h4>
-                            <p style="margin:0; font-size:12px; color:#475569; line-height:1.5;">
-                                <strong>ModernBERT-Large:</strong> Pre-trained on GoEmotions with 28 fine-grained classes. Deep bidirectional attention.<br>
-                                <strong>DistilBERT-dair_ai:</strong> Custom head-trained on Twitter corpora containing 6 basic emotions. Optimized for fast inference.
-                            </p>
-                        </div>
-                        
-                        <div style="margin-bottom:20px;">
-                            <h4 style="margin:0 0 4px 0; font-size:12px; color:#0f172a; text-transform:uppercase; letter-spacing:0.5px;">2. Explainable AI Occlusion Perturbation</h4>
-                            <p style="margin:0; font-size:12px; color:#475569; line-height:1.5; font-family:'JetBrains Mono';">
-                                We measure token importance score: <br>
-                                <span style="color:#2563eb; font-weight:bold;">A(w_i) = P(C | T) - P(C | T \\ {w_i})</span><br>
-                                We drop each word sequentially, computing the change in baseline confidence for the target emotion category.
-                            </p>
-                        </div>
-
-                        <div>
-                            <h4 style="margin:0 0 4px 0; font-size:12px; color:#0f172a; text-transform:uppercase; letter-spacing:0.5px;">3. Dense Semantic Proximity Mapping</h4>
-                            <p style="margin:0; font-size:12px; color:#475569; line-height:1.5;">
-                                An embedder model (<code>all-MiniLM-L6-v2</code>) encodes the input text and a taxonomy of 200+ academic emotions into dense vectors.
-                                Cosine similarity is calculated as: <br>
-                                <strong style="color:#7c3aed;">Cos(θ) = (A • B) / (||A|| ||B||)</strong><br>
-                                This yields zero-shot conceptual expansion matching.
-                            </p>
-                        </div>
-                    </div>
-                    """)
+                    gr.HTML(report_tabs.specs_html())
 
     def toggle_visualization(mode, cached):
         if not cached or cached[0] is None:
@@ -701,7 +522,8 @@ if __name__ == "__main__":
             share=share_flag, 
             prevent_thread_lock=True, 
             show_error=True, 
-            css=CSS
+            css=CSS,
+            js="() => document.body.classList.remove('dark')"
         )
     except Exception as e:
         print(f"[!] Port 7860 occupied ({e}). Falling back to port 7861...", flush=True)
@@ -711,7 +533,8 @@ if __name__ == "__main__":
             share=share_flag, 
             prevent_thread_lock=True, 
             show_error=True, 
-            css=CSS
+            css=CSS,
+            js="() => document.body.classList.remove('dark')"
         )
     
     print(f"[+] Local URL: {local_url}", flush=True)

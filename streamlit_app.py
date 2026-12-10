@@ -3,7 +3,7 @@ streamlit_app.py — Academic Emotion Intelligence Engine
 =====================================================
 A state-of-the-art research-grade Streamlit application utilizing dual model backbones
 (ModernBERT-Large GoEmotions & custom fine-tuned DistilBERT), SentenceTransformers
-for 200+ open-vocabulary emotion semantic expansion, and real-time occlusion-based XAI.
+for open-vocabulary emotion semantic expansion (183 words), and real-time occlusion-based XAI.
 Designed for 100% free permanent deployment on Streamlit Community Cloud (share.streamlit.io).
 """
 
@@ -23,11 +23,10 @@ import streamlit as st
 import plotly.graph_objects as go
 from core_engine import (
     EmotionEngine,
-    PAPER_BENCHMARK,
-    MODEL_BENCHMARKS,
     evaluate_live_benchmark,
     TAXONOMY_200
 )
+import report_tabs
 
 # ── Page Configuration ────────────────────────────────────────────────────────
 st.set_page_config(
@@ -259,7 +258,8 @@ st.markdown("""
 # ── Engine Singleton via st.cache_resource ───────────────────────────────────
 @st.cache_resource(show_spinner="Initializing Neural Models & Semantic Embeddings...")
 def get_engine():
-    return EmotionEngine()
+    # free Streamlit hosting has little memory, so load only what this page uses
+    return EmotionEngine(light=True)
 
 # ── Session State Initializers ────────────────────────────────────────────────
 if "history" not in st.session_state:
@@ -277,7 +277,7 @@ st.markdown("""
     <div class="formal-badge">RESEARCH FRAMEWORK · DUAL TRANSFORMER ARCHITECTURE</div>
     <h1 class="formal-title">EmoSphere-XAI: Emotion Intelligence Platform</h1>
     <p class="formal-subtitle">
-        Fine-Tuned DistilBERT & ModernBERT-Large Backbone &bull; 200+ Open-Vocabulary Concept Mapping &bull; Real-Time Occlusion Explainability (XAI)
+        Fine-Tuned DistilBERT & ModernBERT-Large Backbone &bull; 183 Open-Vocabulary Emotion Words &bull; Real-Time Occlusion Explainability (XAI)
     </p>
 </div>
 """, unsafe_allow_html=True)
@@ -373,7 +373,7 @@ with tab_sandbox:
             # 2. XAI Occlusion
             top_label, base_score, attributions = engine.get_xai_attribution(user_text, model_choice)
 
-            # 3. Semantic Proximity (200+ Taxonomy)
+            # 3. Semantic Proximity (183-word taxonomy)
             nuanced_label, sem_score, _ = engine.predict_semantic(user_text)
 
             latency_ms = (time.time() - start_time) * 1000
@@ -526,114 +526,112 @@ with tab_sandbox:
 # TAB 2: RESEARCH BENCHMARK MATRIX
 # ══════════════════════════════════════════════════════════════════════════════
 with tab_benchmark:
-    st.markdown("""
-    <div class="card-header-title" style="margin-top: 8px;">
-        <span>Figure 5: Overall Research Model Performance (dair-ai/emotion Test Corpus)</span>
-    </div>
-    """, unsafe_allow_html=True)
+    results = report_tabs.R
+    if results is None:
+        st.warning("No measured results found. Run evaluate_models.py to create paper_figures/results.json.")
+    else:
+        ours = results["models"][report_tabs.OURS]["sets"]["Twitter"]
+        labels = [c.capitalize() for c in results["classes"]]
+        cm = ours["confusion_matrix"]
+        n_test = results["test_sizes"]["Twitter"]
+        correct = sum(cm[i][i] for i in range(len(cm)))
 
-    col_kpi_a, col_kpi_b, col_kpi_c, col_kpi_d = st.columns(4)
-    with col_kpi_a:
-        st.markdown(f"""
-        <div class="kpi-card" style="border-top-color: #059669;">
-            <div class="kpi-title">Accuracy Rate</div>
-            <div class="kpi-value" style="color: #047857;">{PAPER_BENCHMARK['accuracy']*100:.1f}%</div>
-            <div class="kpi-sub">1,722 / 2,000 Verified Test Samples</div>
-        </div>
-        """, unsafe_allow_html=True)
-    with col_kpi_b:
-        st.markdown(f"""
-        <div class="kpi-card" style="border-top-color: #2563eb;">
-            <div class="kpi-title">Precision Index</div>
-            <div class="kpi-value" style="color: #1d4ed8;">{PAPER_BENCHMARK['precision']:.4f}</div>
-            <div class="kpi-sub">Weighted precision across classes</div>
-        </div>
-        """, unsafe_allow_html=True)
-    with col_kpi_c:
-        st.markdown(f"""
-        <div class="kpi-card" style="border-top-color: #7c3aed;">
-            <div class="kpi-title">Recall Index</div>
-            <div class="kpi-value" style="color: #6d28d9;">{PAPER_BENCHMARK['recall']:.4f}</div>
-            <div class="kpi-sub">Macro sensitivity rate</div>
-        </div>
-        """, unsafe_allow_html=True)
-    with col_kpi_d:
-        st.markdown(f"""
-        <div class="kpi-card" style="border-top-color: #d97706;">
-            <div class="kpi-title">Macro F1-Score</div>
-            <div class="kpi-value" style="color: #b45309;">{PAPER_BENCHMARK['f1_score']:.4f}</div>
-            <div class="kpi-sub">Harmonic mean balance</div>
+        st.markdown("""
+        <div class="card-header-title" style="margin-top: 8px;">
+            <span>Proposed Model (DeBERTa-v3) Performance: dair-ai/emotion Test Corpus</span>
         </div>
         """, unsafe_allow_html=True)
 
-    st.markdown("<div style='height: 18px;'></div>", unsafe_allow_html=True)
+        cards = [
+            ("Accuracy Rate", f"{ours['accuracy']*100:.1f}%", f"{correct:,} / {n_test:,} test samples", "#059669", "#047857"),
+            ("Precision Index", f"{ours['precision']:.4f}", "Macro average over six classes", "#2563eb", "#1d4ed8"),
+            ("Recall Index", f"{ours['recall']:.4f}", "Macro average over six classes", "#7c3aed", "#6d28d9"),
+            ("Macro F1-Score", f"{ours['f1']:.4f}", "Harmonic mean balance", "#d97706", "#b45309"),
+        ]
+        for column, (title, value, sub, border, color) in zip(st.columns(4), cards):
+            with column:
+                st.markdown(f"""
+                <div class="kpi-card" style="border-top-color: {border};">
+                    <div class="kpi-title">{title}</div>
+                    <div class="kpi-value" style="color: {color};">{value}</div>
+                    <div class="kpi-sub">{sub}</div>
+                </div>
+                """, unsafe_allow_html=True)
 
-    st.markdown("""
-    <div class="card-header-title">
-        <span>Table I: Comparative Architecture Evaluation Matrix</span>
-    </div>
-    """, unsafe_allow_html=True)
+        st.markdown("<div style='height: 18px;'></div>", unsafe_allow_html=True)
 
-    bench_data = []
-    for model_name, metrics in MODEL_BENCHMARKS.items():
-        bench_data.append({
-            "Backbone Architecture": model_name,
-            "Accuracy": f"{metrics['Accuracy']*100:.1f}%",
-            "Macro F1": f"{metrics['Macro F1']*100:.1f}%",
-            "Precision": f"{metrics['Precision']*100:.1f}%",
-            "Recall": f"{metrics['Recall']*100:.1f}%",
-            "Mean Latency": f"{metrics['Latency']:.1f} ms",
-            "Target Taxonomy": metrics.get("Taxonomy", "Standard")
-        })
+        st.markdown("""
+        <div class="card-header-title">
+            <span>Comparative Architecture Evaluation Matrix (six shared emotions, three test sets)</span>
+        </div>
+        """, unsafe_allow_html=True)
 
-    st.dataframe(bench_data, use_container_width=True)
+        sizes = results["test_sizes"]
+        bench_data = []
+        for model_name, entry in results["models"].items():
+            row = {"Model": model_name}
+            for set_name in sizes:
+                row[f"{set_name} Acc"] = f"{entry['sets'][set_name]['accuracy']*100:.1f}%"
+                row[f"{set_name} F1"] = f"{entry['sets'][set_name]['f1']*100:.1f}%"
+            pooled = sum(entry["sets"][s]["accuracy"] * sizes[s] for s in sizes) / sum(sizes.values())
+            row["Overall Acc"] = f"{pooled*100:.1f}%"
+            row["Latency"] = f"{entry['latency_ms']:.1f} ms"
+            bench_data.append(row)
+
+        st.dataframe(bench_data, use_container_width=True, hide_index=True)
+        st.caption(
+            "RoBERTa and ModernBERT were trained on Reddit only; the DistilBERT row is the project's own "
+            "Twitter-trained checkpoint. RoBERTa (3 sources) and DeBERTa (proposed) were trained on all three "
+            "sources; they are research results and cannot be selected in this web app. "
+            "Latency was measured on a laptop RTX 3050."
+            + ("" if os.path.exists(os.path.join(APP_DIR, "emotion_model", "model.safetensors")) else
+               " The live DistilBERT option on this server uses a different, public checkpoint.")
+        )
+
+        st.markdown("<hr style='border-color: #e2e8f0; margin: 24px 0;'>", unsafe_allow_html=True)
+
+        # ── Confusion Matrix Heatmap ──────────────────────────────────────────
+        st.markdown(f"""
+        <div class="card-header-title">
+            <span>Confusion Matrix Across Emotion Categories (DeBERTa-v3, N={n_test:,} Test Set)</span>
+        </div>
+        """, unsafe_allow_html=True)
+
+        fig_cm = go.Figure(data=go.Heatmap(
+            z=cm,
+            x=labels,
+            y=labels,
+            colorscale=[
+                [0.0, "#f8fafc"],
+                [0.1, "#dbeafe"],
+                [0.4, "#93c5fd"],
+                [0.7, "#3b82f6"],
+                [1.0, "#1d4ed8"]
+            ],
+            text=[[str(val) for val in row] for row in cm],
+            texttemplate="<b>%{text}</b>",
+            textfont={"size": 13, "color": "#0f172a"},
+            hoverongaps=False,
+            colorbar=dict(title="Sample Count")
+        ))
+        fig_cm.update_layout(
+            paper_bgcolor='rgba(0,0,0,0)',
+            plot_bgcolor='rgba(0,0,0,0)',
+            font=dict(color='#334155', family="Inter"),
+            xaxis_title="Predicted Class",
+            yaxis_title="True Ground Truth",
+            yaxis_autorange="reversed",
+            height=380,
+            margin=dict(l=40, r=40, t=10, b=40)
+        )
+        st.plotly_chart(fig_cm, use_container_width=True)
 
     st.markdown("<hr style='border-color: #e2e8f0; margin: 24px 0;'>", unsafe_allow_html=True)
 
-    # ── Figure 6: Confusion Matrix Heatmap ────────────────────────────────────
+    # ── Live Latency Check ────────────────────────────────────────────────────
     st.markdown("""
     <div class="card-header-title">
-        <span>Figure 6: Confusion Matrix Across Emotion Categories (DistilBERT N=2,000 Test Set)</span>
-    </div>
-    """, unsafe_allow_html=True)
-
-    cm = PAPER_BENCHMARK["confusion_matrix"]
-    labels = PAPER_BENCHMARK["labels"]
-
-    fig_cm = go.Figure(data=go.Heatmap(
-        z=cm,
-        x=labels,
-        y=labels,
-        colorscale=[
-            [0.0, "#f8fafc"],
-            [0.1, "#dbeafe"],
-            [0.4, "#93c5fd"],
-            [0.7, "#3b82f6"],
-            [1.0, "#1d4ed8"]
-        ],
-        text=[[str(val) for val in row] for row in cm],
-        texttemplate="<b>%{text}</b>",
-        textfont={"size": 13, "color": "#0f172a"},
-        hoverongaps=False,
-        colorbar=dict(title="Sample Count")
-    ))
-    fig_cm.update_layout(
-        paper_bgcolor='rgba(0,0,0,0)',
-        plot_bgcolor='rgba(0,0,0,0)',
-        font=dict(color='#334155', family="Inter"),
-        xaxis_title="Predicted Class",
-        yaxis_title="True Ground Truth",
-        height=380,
-        margin=dict(l=40, r=40, t=10, b=40)
-    )
-    st.plotly_chart(fig_cm, use_container_width=True)
-
-    st.markdown("<hr style='border-color: #e2e8f0; margin: 24px 0;'>", unsafe_allow_html=True)
-
-    # ── Live Benchmark Validation Runner ─────────────────────────────────────
-    st.markdown("""
-    <div class="card-header-title">
-        <span>Corpus Validation Protocol</span>
+        <span>Live Latency Check</span>
     </div>
     """, unsafe_allow_html=True)
 
@@ -642,18 +640,18 @@ with tab_benchmark:
     with col_bench_run:
         eval_model = st.selectbox("Validation Model Target:", ["DistilBERT (Fine-Tuned)", "ModernBERT-Large (GoEmotions)"])
         sample_size = st.slider("Evaluation Sample Set:", min_value=10, max_value=50, value=20, step=5)
-        run_btn = st.button("Execute Corpus Validation", type="primary", use_container_width=True)
+        run_btn = st.button("Measure Latency", type="primary", use_container_width=True)
 
     with col_bench_res:
         if run_btn:
-            with st.spinner("Executing real-time inference across test corpus..."):
-                metrics, latency_avg = evaluate_live_benchmark(eval_model, sample_size)
-                st.success("Corpus validation finished successfully.")
+            with st.spinner("Timing inference on sample sentences..."):
+                metrics, latency_avg = evaluate_live_benchmark(eval_model, sample_size, engine=get_engine())
+                st.success("Latency measured.")
                 st.json({
                     "Target Architecture": eval_model,
-                    "Evaluated Samples": sample_size,
+                    "Timed Samples": sample_size,
                     "Empirical Mean Latency": f"{latency_avg:.2f} ms / sample",
-                    "Validated Performance Metrics": metrics
+                    "Offline test-set scores (2,000 sentences, not re-run now)": metrics
                 })
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -675,10 +673,10 @@ with tab_taxonomy:
     [Primary Backbone: ModernBERT / DistilBERT]    [Semantic Encoder: all-MiniLM-L6-v2]
            │                                               │
            ▼                                               ▼
-    Discrete Classification (6 / 28 Classes)       768-D Dense Semantic Projection
+    Discrete Classification (6 / 28 Classes)       384-D Dense Semantic Projection
            │                                               │
            ▼                                               ▼
-    Softmax Distribution & Shannon Entropy         Cosine Similarity against 200+ Lexicon
+    Softmax Distribution & Shannon Entropy         Cosine Similarity against 183-word Lexicon
            └───────────────────────┬───────────────────────┘
                                    ▼
           Unified Multimodal Emotion Assessment & Occlusion XAI
@@ -689,7 +687,7 @@ with tab_taxonomy:
 
     st.markdown("""
     <div class="card-header-title">
-        <span>Open-Vocabulary Affective Concept Taxonomy (200+ Entries)</span>
+        <span>Open-Vocabulary Affective Concept Taxonomy (183 Entries)</span>
     </div>
     """, unsafe_allow_html=True)
 
