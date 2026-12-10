@@ -3,7 +3,7 @@ gradio>=6.0.0
 fastapi>=0.120.0
 torch
 torchvision
-transformers
+transformers>=5.0
 datasets
 scikit-learn
 numpy

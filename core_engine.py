@@ -376,8 +376,10 @@ class EmotionEngine:
         for cat, rx in NEGATIVE_REGEX:
             if rx.search(text):
                 add(cat, 1.0)
-        sims = torch.mm(self._get_embeddings([text]), self._proto_emb.T)[0]
-        for cat in set(self._proto_cats):
+        # Without the sentiment model's veto (light mode), similarity alone also fires on
+        # happy sentences and adds no catches, so only the text patterns are used there.
+        sims = None if self.light else torch.mm(self._get_embeddings([text]), self._proto_emb.T)[0]
+        for cat in set(self._proto_cats) if sims is not None else ():
             idxs = [i for i, c in enumerate(self._proto_cats) if c == cat]
             sim = float(max(sims[i] for i in idxs))
             add(cat, (sim - GUARD_SIM_LOW) / (GUARD_SIM_HIGH - GUARD_SIM_LOW) if sim > GUARD_SIM_LOW else 0.0)
