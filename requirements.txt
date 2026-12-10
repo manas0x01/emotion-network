@@ -9,3 +9,4 @@ scikit-learn
 numpy
 plotly
 sentence-transformers
+sentencepiece
