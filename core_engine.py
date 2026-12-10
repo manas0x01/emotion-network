@@ -5,8 +5,10 @@
     evaluate_live_benchmark – live latency, plus scores measured by evaluate_models.py
 """
 
+import gc
 import os
 import sys
+import threading
 import time
 import math
 import re
@@ -174,11 +176,16 @@ POLARITY_GENERIC_STRENGTH = 0.70
 POLARITY_POSITIVE_VETO = 0.05  # P(negative) below this halves unconfirmed regex/embedding hits
 
 
+# The trained 8-class model, used when there is no local deberta_model/ folder (web hosting).
+DEBERTA_REPO = "xmanas/deberta-v3-emotion-8class"
+
+
 class EmotionEngine:
     def __init__(self, modernbert_model="cirimus/modernbert-large-go-emotions", distilbert_path="./emotion_model",
                  light=False):
-        """light=True keeps memory low (free web hosting): no separate RoBERTa, and the
-        negative-intent guard runs without toxic-bert and the sentiment model."""
+        """light=True keeps memory low (free web hosting): classifiers are loaded when first
+        used and only one stays in memory, and the negative-intent guard runs without
+        toxic-bert and the sentiment model."""
         in_zero_gpu = "SPACES_ZERO_GPU" in os.environ
         can_use_cuda = torch.cuda.is_available() and not in_zero_gpu
         self.device_id = 0 if can_use_cuda else -1
@@ -188,27 +195,53 @@ class EmotionEngine:
         print(" [EmoSphere‑XAI] Initializing Dual‑Transformer Architecture")
         print(f" [Device] Running on: {self.device_name}")
         print("=" * 70)
-        print("[Core: Pipeline A] Loading ModernBERT‑Large …")
-        try:
-            self.classifier_modernbert = pipeline(
-                "text-classification",
-                model=modernbert_model,
-                top_k=None,
-                device=self.device_id,
-                dtype=torch.bfloat16 if can_use_cuda else torch.float32,
-            )
-            print("[+] Pipeline A loaded successfully.")
-        except Exception as e:
-            print(f"[!] ModernBERT load failed ({e}); falling back to SamLowe/roberta-base-go_emotions …")
-            self.classifier_modernbert = pipeline(
-                "text-classification",
-                model="SamLowe/roberta-base-go_emotions",
-                top_k=None,
-                device=self.device_id,
-            )
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        self.light = light
+        self.custom_labels = ['sadness', 'joy', 'love', 'anger', 'fear', 'surprise']
+        le_path = os.path.join(base_dir, "label_encoder.pkl")
+        if os.path.exists(le_path):
+            try:
+                with open(le_path, "rb") as f:
+                    le = pickle.load(f)
+                self.custom_labels = [str(x) for x in list(le.classes_)]
+                print(f"[+] Custom DistilBERT Labels: {self.custom_labels}")
+            except Exception as e:
+                print(f"[!] Warning reading label_encoder.pkl ({e}); using defaults.")
+        deberta_path = os.path.join(base_dir, "deberta_model")
         if light:
-            self.classifier_roberta = self.classifier_modernbert
+            # models are loaded on first use, and only one is kept (see _classifier)
+            distil_path = os.path.join(base_dir, "emotion_model")
+            self._sources = {
+                "modernbert": modernbert_model,
+                "roberta": "SamLowe/roberta-base-go_emotions",
+                "distilbert": distil_path if os.path.exists(os.path.join(distil_path, "model.safetensors"))
+                              else "bhadresh-savani/distilbert-base-uncased-emotion",
+                "deberta": deberta_path if os.path.exists(os.path.join(deberta_path, "model.safetensors"))
+                           else DEBERTA_REPO,
+            }
+            self._backbone = (None, None)
+            self._lock = threading.Lock()
+            self.classifier_modernbert = self.classifier_roberta = None
+            self.classifier_distilbert = self.classifier_deberta = None
         else:
+            print("[Core: Pipeline A] Loading ModernBERT‑Large …")
+            try:
+                self.classifier_modernbert = pipeline(
+                    "text-classification",
+                    model=modernbert_model,
+                    top_k=None,
+                    device=self.device_id,
+                    dtype=torch.bfloat16 if can_use_cuda else torch.float32,
+                )
+                print("[+] Pipeline A loaded successfully.")
+            except Exception as e:
+                print(f"[!] ModernBERT load failed ({e}); falling back to SamLowe/roberta-base-go_emotions …")
+                self.classifier_modernbert = pipeline(
+                    "text-classification",
+                    model="SamLowe/roberta-base-go_emotions",
+                    top_k=None,
+                    device=self.device_id,
+                )
             print("[Core: Pipeline C] Loading RoBERTa (GoEmotions) …")
             try:
                 self.classifier_roberta = pipeline(
@@ -220,27 +253,37 @@ class EmotionEngine:
             except Exception as e:
                 print(f"[!] RoBERTa load failed ({e}); using Pipeline A for the RoBERTa option.")
                 self.classifier_roberta = self.classifier_modernbert
-        # Pipeline B – DistilBERT (6‑class)
-        print("[Core: Pipeline B] Loading DistilBERT …")
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        if distilbert_path is None or distilbert_path == "./emotion_model":
-            distilbert_path = os.path.join(base_dir, "emotion_model")
+            # Pipeline B – DistilBERT (6‑class)
+            print("[Core: Pipeline B] Loading DistilBERT …")
+            if distilbert_path is None or distilbert_path == "./emotion_model":
+                distilbert_path = os.path.join(base_dir, "emotion_model")
 
-        # Check if actual weights exist in checkpoint folder
-        weights_exist = os.path.exists(os.path.join(distilbert_path, "model.safetensors")) or \
-                        os.path.exists(os.path.join(distilbert_path, "pytorch_model.bin"))
-        if weights_exist:
-            try:
-                self.classifier_distilbert = pipeline(
-                    "text-classification",
-                    model=distilbert_path,
-                    tokenizer=distilbert_path,
-                    top_k=None,
-                    device=self.device_id,
-                )
-                print(f"[+] DistilBERT loaded from '{distilbert_path}'.")
-            except Exception as e:
-                print(f"[!] Local load failed ({e}), loading cloud model …")
+            # Check if actual weights exist in checkpoint folder
+            weights_exist = os.path.exists(os.path.join(distilbert_path, "model.safetensors")) or \
+                            os.path.exists(os.path.join(distilbert_path, "pytorch_model.bin"))
+            if weights_exist:
+                try:
+                    self.classifier_distilbert = pipeline(
+                        "text-classification",
+                        model=distilbert_path,
+                        tokenizer=distilbert_path,
+                        top_k=None,
+                        device=self.device_id,
+                    )
+                    print(f"[+] DistilBERT loaded from '{distilbert_path}'.")
+                except Exception as e:
+                    print(f"[!] Local load failed ({e}), loading cloud model …")
+                    try:
+                        self.classifier_distilbert = pipeline(
+                            "text-classification",
+                            model="bhadresh-savani/distilbert-base-uncased-emotion",
+                            top_k=None,
+                            device=self.device_id,
+                        )
+                    except Exception:
+                        self.classifier_distilbert = self.classifier_modernbert
+            else:
+                print(f"[!] Checkpoint weights not found locally – loading bhadresh-savani/distilbert-base-uncased-emotion …")
                 try:
                     self.classifier_distilbert = pipeline(
                         "text-classification",
@@ -248,43 +291,21 @@ class EmotionEngine:
                         top_k=None,
                         device=self.device_id,
                     )
-                except Exception:
+                except Exception as e:
+                    print(f"[!] Fallback to modernbert due to {e}")
                     self.classifier_distilbert = self.classifier_modernbert
-        else:
-            print(f"[!] Checkpoint weights not found locally – loading bhadresh-savani/distilbert-base-uncased-emotion …")
-            try:
-                self.classifier_distilbert = pipeline(
-                    "text-classification",
-                    model="bhadresh-savani/distilbert-base-uncased-emotion",
-                    top_k=None,
-                    device=self.device_id,
-                )
-            except Exception as e:
-                print(f"[!] Fallback to modernbert due to {e}")
-                self.classifier_distilbert = self.classifier_modernbert
-        self.custom_labels = ['sadness', 'joy', 'love', 'anger', 'fear', 'surprise']
-        le_path = os.path.join(base_dir, "label_encoder.pkl")
-        if os.path.exists(le_path):
-            try:
-                with open(le_path, "rb") as f:
-                    le = pickle.load(f)
-                self.custom_labels = [str(x) for x in list(le.classes_)]
-                print(f"[+] Custom DistilBERT Labels: {self.custom_labels}")
-            except Exception as e:
-                print(f"[!] Warning reading label_encoder.pkl ({e}); using defaults.")
-        # Pipeline D – DeBERTa-v3 (8-class), trained by train_deberta.py
-        self.classifier_deberta = None
-        deberta_path = os.path.join(base_dir, "deberta_model")
-        if not light and os.path.exists(os.path.join(deberta_path, "model.safetensors")):
-            print("[Core: Pipeline D] Loading DeBERTa …")
-            try:
-                self.classifier_deberta = pipeline(
-                    "text-classification", model=deberta_path, tokenizer=deberta_path,
-                    top_k=None, device=self.device_id, truncation=True, max_length=256,
-                )
-                print(f"[+] DeBERTa loaded from '{deberta_path}'.")
-            except Exception as e:
-                print(f"[!] DeBERTa load failed ({e}); the DeBERTa option is disabled.")
+            # Pipeline D – DeBERTa-v3 (8-class), trained by train_deberta.py
+            self.classifier_deberta = None
+            if os.path.exists(os.path.join(deberta_path, "model.safetensors")):
+                print("[Core: Pipeline D] Loading DeBERTa …")
+                try:
+                    self.classifier_deberta = pipeline(
+                        "text-classification", model=deberta_path, tokenizer=deberta_path,
+                        top_k=None, device=self.device_id, truncation=True, max_length=256,
+                    )
+                    print(f"[+] DeBERTa loaded from '{deberta_path}'.")
+                except Exception as e:
+                    print(f"[!] DeBERTa load failed ({e}); the DeBERTa option is disabled.")
         # Semantic embedding engine – all‑MiniLM‑L6‑v2
         print("[Core: Semantic Engine] Initializing SentenceTransformer …")
         sem_name = "sentence-transformers/all-MiniLM-L6-v2"
@@ -418,16 +439,31 @@ class EmotionEngine:
                for r in results]
         return sorted(out, key=lambda x: x['score'], reverse=True)
 
+    def _classifier(self, kind, loaded):
+        """The pipeline loaded at start-up, or in light mode the single one kept in memory."""
+        if not self.light:
+            return loaded
+        with self._lock:
+            if self._backbone[0] != kind:
+                self._backbone = (None, None)  # free the previous model before loading
+                gc.collect()
+                print(f"[Core] Loading {kind} from {self._sources[kind]} …")
+                self._backbone = (kind, pipeline(
+                    "text-classification", model=self._sources[kind], top_k=None,
+                    device=self.device_id, truncation=True, max_length=256))
+            return self._backbone[1]
+
     def predict_base(self, text, model_type="ModernBERT (28 Classes)", use_guard=True):
         if "DeBERTa" in model_type:
-            if self.classifier_deberta is None:
+            clf = self._classifier("deberta", self.classifier_deberta)
+            if clf is None:
                 raise ValueError("DeBERTa model not found - run train_deberta.py first.")
-            raw = self.classifier_deberta(text)[0]
+            raw = clf(text)[0]
             results = sorted([{'label': r['label'], 'score': float(r['score'])} for r in raw], key=lambda x: x['score'], reverse=True)
             # DistilBERT's six classes plus "caring" and "neutral", so the same guard priors apply
             return self._apply_guard(text, results, True) if use_guard else results
         if "DistilBERT" in model_type:
-            raw = self.classifier_distilbert(text)[0]
+            raw = self._classifier("distilbert", self.classifier_distilbert)(text)[0]
             mapped = []
             for r in raw:
                 try:
@@ -438,7 +474,8 @@ class EmotionEngine:
             results = sorted(mapped, key=lambda x: x['score'], reverse=True)
             return self._apply_guard(text, results, True) if use_guard else results
         else:
-            clf = self.classifier_roberta if "RoBERTa" in model_type else self.classifier_modernbert
+            clf = (self._classifier("roberta", self.classifier_roberta) if "RoBERTa" in model_type
+                   else self._classifier("modernbert", self.classifier_modernbert))
             raw = clf(text)[0]
             results = sorted([{'label': r['label'], 'score': float(r['score'])} for r in raw], key=lambda x: x['score'], reverse=True)
             return self._apply_guard(text, results, False) if use_guard else results
@@ -529,8 +566,8 @@ def evaluate_live_benchmark(model_name="DistilBERT (Fine-Tuned)", sample_size=20
         
     avg_latency = (total_time / runs) * 1000.0
     
-    key = "DistilBERT" if "DistilBERT" in str(model_name) else (
-        "RoBERTa" if "RoBERTa" in str(model_name) else "ModernBERT")
+    key = next((measured_name for part, measured_name in (("DeBERTa", "DeBERTa (proposed)"),
+                ("DistilBERT", "DistilBERT"), ("RoBERTa", "RoBERTa")) if part in str(model_name)), "ModernBERT")
     metrics = {}
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "paper_figures", "results.json")
     if os.path.exists(path):

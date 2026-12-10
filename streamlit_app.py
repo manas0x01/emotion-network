@@ -277,7 +277,7 @@ st.markdown("""
     <div class="formal-badge">RESEARCH FRAMEWORK · DUAL TRANSFORMER ARCHITECTURE</div>
     <h1 class="formal-title">EmoSphere-XAI: Emotion Intelligence Platform</h1>
     <p class="formal-subtitle">
-        Fine-Tuned DistilBERT & ModernBERT-Large Backbone &bull; 183 Open-Vocabulary Emotion Words &bull; Real-Time Occlusion Explainability (XAI)
+        Multi-Source DeBERTa-v3, ModernBERT-Large & DistilBERT Backbones &bull; 183 Open-Vocabulary Emotion Words &bull; Real-Time Occlusion Explainability (XAI)
     </p>
 </div>
 """, unsafe_allow_html=True)
@@ -336,6 +336,7 @@ with tab_sandbox:
         model_choice = st.selectbox(
             "Transformer Backbone:",
             [
+                "DeBERTa-v3 (Proposed, 8-Class)",
                 "ModernBERT-Large (GoEmotions 28-Class)",
                 "DistilBERT (Fine-Tuned 6-Class)",
             ],
@@ -582,7 +583,7 @@ with tab_benchmark:
         st.caption(
             "RoBERTa and ModernBERT were trained on Reddit only; the DistilBERT row is the project's own "
             "Twitter-trained checkpoint. RoBERTa (3 sources) and DeBERTa (proposed) were trained on all three "
-            "sources; they are research results and cannot be selected in this web app. "
+            "sources; RoBERTa (3 sources) is a research baseline that cannot be selected here. "
             "Latency was measured on a laptop RTX 3050."
             + ("" if os.path.exists(os.path.join(APP_DIR, "emotion_model", "model.safetensors")) else
                " The live DistilBERT option on this server uses a different, public checkpoint.")
@@ -638,7 +639,7 @@ with tab_benchmark:
     col_bench_run, col_bench_res = st.columns([1, 2], gap="medium")
 
     with col_bench_run:
-        eval_model = st.selectbox("Validation Model Target:", ["DistilBERT (Fine-Tuned)", "ModernBERT-Large (GoEmotions)"])
+        eval_model = st.selectbox("Validation Model Target:", ["DeBERTa-v3 (Proposed)", "DistilBERT (Fine-Tuned)", "ModernBERT-Large (GoEmotions)"])
         sample_size = st.slider("Evaluation Sample Set:", min_value=10, max_value=50, value=20, step=5)
         run_btn = st.button("Measure Latency", type="primary", use_container_width=True)
 
@@ -670,10 +671,10 @@ with tab_taxonomy:
            │
            ├───────────────────────────────────────────────┐
            ▼                                               ▼
-    [Primary Backbone: ModernBERT / DistilBERT]    [Semantic Encoder: all-MiniLM-L6-v2]
+    [Backbone: DeBERTa / ModernBERT / DistilBERT]    [Semantic Encoder: all-MiniLM-L6-v2]
            │                                               │
            ▼                                               ▼
-    Discrete Classification (6 / 28 Classes)       384-D Dense Semantic Projection
+    Discrete Classification (6 / 8 / 28 Classes)       384-D Dense Semantic Projection
            │                                               │
            ▼                                               ▼
     Softmax Distribution & Shannon Entropy         Cosine Similarity against 183-word Lexicon
